@@ -1,0 +1,353 @@
+# Test packages for this fork only; no release publishing or Apple signing secrets.
+name: mini-player test packages
+'on':
+  push:
+    branches:
+    - feature/mini-player-test-builds
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: mini-player-test-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  SOURCE_DATE_EPOCH: '315532800'
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: x86_64-unknown-linux-gnu
+          os: ubuntu-22.04
+        - target: aarch64-apple-darwin
+          os: macos-15
+        - target: x86_64-apple-darwin
+          os: macos-15
+    steps:
+    - uses: actions/checkout@v7
+    - name: name the artifact
+      id: meta
+      shell: bash
+      run: echo "version=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+    - name: system dependencies
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential pkg-config cmake mold \
+          libasound2-dev libfontconfig1-dev libfreetype-dev \
+          libx11-dev libxcb1-dev libxcursor-dev libxi-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          libvulkan-dev libdbus-1-dev
+    - name: rust toolchain
+      shell: bash
+      run: rustup toolchain install && rustup target add ${{ matrix.target }}
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        key: mini-player-test-${{ matrix.target }}
+        cache-on-failure: true
+    - name: build
+      shell: bash
+      run: cargo build --release --locked --package sonora --target ${{ matrix.target }} --config profile.release.lto=false
+        --config profile.release.package.music.codegen-units=16 --config profile.release.package.state.codegen-units=16
+        --config profile.release.package.views.codegen-units=16
+    - name: stage the executable
+      shell: bash
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        TARGET: ${{ matrix.target }}
+      run: |
+        set -euo pipefail
+        mkdir -p dist
+        case "$RUNNER_OS" in
+          macOS)
+            cp \
+              "target/$TARGET/release/sonora" \
+              "dist/sonora-$TARGET"
+            ;;
+
+          Windows)
+            cp \
+              "target/$TARGET/release/sonora.exe" \
+              "dist/sonora-$VERSION-$TARGET.exe"
+            ;;
+
+          *)
+            cp \
+              "target/$TARGET/release/sonora" \
+              "dist/sonora-$VERSION-$TARGET"
+            ;;
+        esac
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ runner.os == 'macOS' && format('darwin-{0}', matrix.target) || format('release-{0}', matrix.target)
+          }}
+        path: dist/*
+        if-no-files-found: error
+    timeout-minutes: 60
+  bundle:
+    name: macos app bundle
+    needs: build
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v7
+    - name: name the artifact
+      id: meta
+      shell: bash
+      run: |-
+        echo "version=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+        echo "number=0.0.0" >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@v8
+      with:
+        pattern: darwin-*
+        path: darwin
+        merge-multiple: true
+    - name: assemble the bundle
+      shell: bash
+      env:
+        NUMBER: ${{ steps.meta.outputs.number }}
+      run: |
+        set -euo pipefail
+
+        mkdir -p \
+          Sonora.app/Contents/MacOS \
+          Sonora.app/Contents/Resources
+
+        lipo -create \
+          -output Sonora.app/Contents/MacOS/sonora \
+          darwin/sonora-aarch64-apple-darwin \
+          darwin/sonora-x86_64-apple-darwin
+        chmod +x Sonora.app/Contents/MacOS/sonora
+        lipo -info Sonora.app/Contents/MacOS/sonora
+
+        # The Homebrew casks link these into the shell completion folders.
+        completions=Sonora.app/Contents/Resources/completions
+        mkdir -p "$completions"
+        Sonora.app/Contents/MacOS/sonora completions bash > "$completions/sonora.bash"
+        Sonora.app/Contents/MacOS/sonora completions zsh > "$completions/_sonora"
+        Sonora.app/Contents/MacOS/sonora completions fish > "$completions/sonora.fish"
+        test -s "$completions/sonora.bash"
+        test -s "$completions/_sonora"
+        test -s "$completions/sonora.fish"
+
+        cp \
+          assets/macos/sonora.icns \
+          assets/macos/Assets.car \
+          Sonora.app/Contents/Resources/
+
+        cp \
+          COPYING \
+          Sonora.app/Contents/Resources/LICENSE
+
+        cp \
+          docs/THIRD-PARTY.md \
+          Sonora.app/Contents/Resources/
+
+        cp \
+          assets/fonts/LICENSE.txt \
+          Sonora.app/Contents/Resources/LICENSE.Inter
+
+        mkdir -p Sonora.app/Contents/Resources/icons
+        cp assets/icons/LICENSE Sonora.app/Contents/Resources/icons/LICENSE
+        for licence in assets/icons/*/LICENSE; do
+          pack="$(basename "$(dirname "$licence")")"
+          cp "$licence" "Sonora.app/Contents/Resources/icons/LICENSE.$pack"
+        done
+
+        sed \
+          "s/@VERSION@/$NUMBER/g" \
+          assets/macos/Info.plist \
+          > Sonora.app/Contents/Info.plist
+
+        plutil -lint Sonora.app/Contents/Info.plist
+    - name: sign the bundle
+      shell: bash
+      run: |-
+        codesign --force --sign - Sonora.app
+        codesign --verify --strict --verbose=2 Sonora.app
+    - name: create the disk image
+      shell: bash
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        IDENTITY: '-'
+      run: |
+        set -euo pipefail
+        mkdir -p dist staging
+        cp -R Sonora.app staging/
+        ln -s /Applications staging/Applications
+        megabytes=$(du -ms staging | cut -f1)
+        image="dist/sonora-$VERSION-macos.dmg"
+        hdiutil create \
+          -volname Sonora \
+          -srcfolder staging \
+          -size "$((megabytes + 128))m" \
+          -ov \
+          -format UDZO \
+          "$image"
+
+        if [ "$IDENTITY" != - ]; then
+          codesign --timestamp --sign "$IDENTITY" "$image"
+          codesign --verify --verbose=2 "$image"
+        fi
+    - uses: actions/upload-artifact@v7
+      with:
+        name: release-macos
+        path: dist/*
+        if-no-files-found: error
+  appimage:
+    name: AppImage (${{ matrix.variant.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+        - arch: x86_64
+          target: x86_64-unknown-linux-gnu
+          runner: ubuntu-22.04
+    runs-on: ${{ matrix.variant.runner }}
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: 1
+      ARCH: ${{ matrix.variant.arch }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: name the artifact
+      id: meta
+      shell: bash
+      run: |-
+        echo "version=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+        echo "number=" >> "$GITHUB_OUTPUT"
+        echo "update=" >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@v8
+      with:
+        name: release-${{ matrix.variant.target }}
+        path: staged
+    - name: system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          patchelf file desktop-file-utils \
+          libasound2 libfontconfig1 libfreetype6 libsqlite3-0 \
+          libx11-6 libxcb1 libxcursor1 libxi6 \
+          libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
+          libvulkan1 libdbus-1-3
+    - name: fetch the AppImage tools
+      run: |
+        set -euo pipefail
+        base=https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous
+        curl -fsSL -o linuxdeploy "$base/linuxdeploy-$ARCH.AppImage"
+        base=https://github.com/AppImage/appimagetool/releases/download/continuous
+        curl -fsSL -o appimagetool "$base/appimagetool-$ARCH.AppImage"
+        chmod +x linuxdeploy appimagetool
+    - name: assemble the AppDir
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        NUMBER: ${{ steps.meta.outputs.number }}
+        UPDATE: ${{ steps.meta.outputs.update }}
+        TARGET: ${{ matrix.variant.target }}
+        NIGHTLY: ''
+      run: |
+        set -euo pipefail
+
+        mkdir -p AppDir/usr/bin
+        cp "staged/sonora-$VERSION-$TARGET" AppDir/usr/bin/sonora
+        chmod +x AppDir/usr/bin/sonora
+        channel=stable
+        if [ -n "$NIGHTLY" ]; then channel=nightly; fi
+        jq -n --arg version "$NUMBER" --arg channel "$channel" --arg commit "$GITHUB_SHA" \
+          '{version: $version, channel: $channel, commit: $commit}' > AppDir/usr/bin/sonora-build.json
+
+        # Artwork is compiled into the executable. The AppDir supplies launcher integration.
+        mkdir -p AppDir/usr/share/icons
+        cp -R assets/linux/icons/hicolor AppDir/usr/share/icons/
+
+        # The keys AppImage managers identify and version the app by go into a copy, so the
+        # entry the Flatpak and the distribution packages install stays as it is.
+        homepage="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+        mkdir -p desktop
+        cp assets/linux/sonora.desktop desktop/sonora.desktop
+        {
+          echo "X-AppImage-Name=Sonora"
+          echo "X-AppImage-Arch=$ARCH"
+          echo "X-AppImage-Homepage=$homepage"
+          if [ -n "$NUMBER" ]; then echo "X-AppImage-Version=$NUMBER"; fi
+          if [ -n "$UPDATE" ]; then echo "X-AppImage-UpdateURL=$homepage"; fi
+        } >> desktop/sonora.desktop
+        desktop-file-validate desktop/sonora.desktop
+
+        ./linuxdeploy \
+          --appdir AppDir \
+          --executable AppDir/usr/bin/sonora \
+          --desktop-file desktop/sonora.desktop \
+          --icon-file assets/linux/sonora.svg
+
+        # appimagetool makes the image's own icon only from a PNG or XPM in the top level of the
+        # AppDir, and linuxdeploy puts the SVG there.
+        cp assets/linux/icons/hicolor/256x256/apps/sonora.png AppDir/sonora.png
+
+        # The Vulkan loader has to be the host's: it is what finds the host's ICD, and a loader
+        # this old paired with a current driver is how an AppImage stops starting.
+        rm -f AppDir/usr/lib/libvulkan.so.1*
+
+        mkdir -p AppDir/usr/share/doc/sonora/icons
+        cp COPYING AppDir/usr/share/doc/sonora/LICENSE
+        cp docs/THIRD-PARTY.md AppDir/usr/share/doc/sonora/
+        cp assets/fonts/LICENSE.txt AppDir/usr/share/doc/sonora/LICENSE.Inter
+        cp assets/icons/LICENSE AppDir/usr/share/doc/sonora/icons/LICENSE
+        for licence in assets/icons/*/LICENSE; do
+          pack="$(basename "$(dirname "$licence")")"
+          cp "$licence" "AppDir/usr/share/doc/sonora/icons/LICENSE.$pack"
+        done
+    - name: build the AppImage
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        UPDATE: ${{ steps.meta.outputs.update }}
+      run: |
+        set -euo pipefail
+        mkdir -p dist
+        image="sonora-$VERSION-$ARCH.AppImage"
+
+        # Given update information, appimagetool embeds it and writes the .zsync that
+        # AppImageUpdate diffs against beside the image, with a zsyncmake of its own.
+        # It also copies a VERSION it finds in its environment into X-AppImage-Version,
+        # which would put the tag's v prefix over the bare number the desktop file carries.
+        flags=()
+        if [ -n "$UPDATE" ]; then flags=(--updateinformation "$UPDATE"); fi
+        env -u VERSION ./appimagetool "${flags[@]}" AppDir "dist/$image"
+        if [ -f "$image.zsync" ]; then mv "$image.zsync" dist/; fi
+    - name: inspect the AppImage
+      env:
+        VERSION: ${{ steps.meta.outputs.version }}
+        NUMBER: ${{ steps.meta.outputs.number }}
+        UPDATE: ${{ steps.meta.outputs.update }}
+      run: |
+        set -euo pipefail
+        cd dist
+        image="sonora-$VERSION-$ARCH.AppImage"
+        "./$image" --appimage-extract > /dev/null
+        test -x squashfs-root/usr/bin/sonora
+        test -f squashfs-root/sonora.desktop
+        grep -qx "X-AppImage-Arch=$ARCH" squashfs-root/sonora.desktop
+        if [ -n "$NUMBER" ]; then
+          grep -qx "X-AppImage-Version=$NUMBER" squashfs-root/sonora.desktop
+        fi
+        if [ -n "$UPDATE" ]; then
+          test -f "$image.zsync"
+          # The runtime answers nothing to this flag once it is told to extract and run.
+          test "$(env -u APPIMAGE_EXTRACT_AND_RUN "./$image" --appimage-updateinformation)" = "$UPDATE"
+        else
+          test ! -e "$image.zsync"
+        fi
+        test -f squashfs-root/usr/share/doc/sonora/THIRD-PARTY.md
+        test ! -e squashfs-root/usr/lib/libvulkan.so.1
+        ldd squashfs-root/usr/bin/sonora
+        rm -rf squashfs-root
+    - uses: actions/upload-artifact@v7
+      with:
+        name: release-appimage-${{ matrix.variant.arch }}
+        path: dist/*
+        if-no-files-found: error
